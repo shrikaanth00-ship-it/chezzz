@@ -105,3 +105,76 @@ def test_api_health_analyze_cache_crud_and_openings(tmp_path: Path) -> None:
 
         op_bad = client.get("/api/openings/lookup", params={"fen": "not-a-fen"})
         assert op_bad.status_code == 400
+
+
+def test_api_single_flight_rejects_concurrent_analysis_while_health_stays_responsive(
+    tmp_path: Path,
+) -> None:
+    import threading
+    import time
+
+    entered = threading.Event()
+    release = threading.Event()
+    created_count = 0
+    count_lock = threading.Lock()
+
+    class _BlockingEngine:
+        def __init__(self, settings: EngineEvalSettings) -> None:
+            nonlocal created_count
+            with count_lock:
+                created_count += 1
+            self.version = "FakeFish 1.0"
+            self.settings = settings
+
+        def evaluate(self, board: chess.Board, limit: SearchLimit, multipv: int = 1) -> PositionEval:
+            entered.set()
+            release.wait(timeout=5.0)
+            move = next(iter(board.legal_moves)).uci()
+            return PositionEval(
+                fen=board.fen(),
+                pvs=(PVLine(1, 20, None, cp_to_win_prob(20), (move,), depth=10, nodes=1000),),
+            )
+
+        def close(self) -> None:
+            pass
+
+    app = create_app(
+        db_path=tmp_path / "singleflight.db",
+        engine_factory=lambda s: _BlockingEngine(s),
+        workers=2,
+    )
+
+    pgn = "1. e4 e5 *"
+    first_result: dict[str, object] = {}
+
+    with TestClient(app) as client:
+        def _run_first() -> None:
+            r = client.post("/api/games/analyze", json={"pgn": pgn, "nodes": 10_000, "workers": 2})
+            first_result["status"] = r.status_code
+
+        t1 = threading.Thread(target=_run_first)
+        t1.start()
+        assert entered.wait(timeout=3.0)
+
+        # Second concurrent analysis must be rejected with 409 without spawning a second pool
+        r2 = client.post("/api/games/analyze", json={"pgn": pgn, "nodes": 10_000, "workers": 2})
+        assert r2.status_code == 409
+        with count_lock:
+            assert created_count == 2  # only the 2 workers from request #1
+
+        # /api/health must respond immediately and report analysis_in_progress=True
+        t_health = time.perf_counter()
+        hr = client.get("/api/health")
+        health_dt = time.perf_counter() - t_health
+        assert hr.status_code == 200
+        assert hr.json()["analysis_in_progress"] is True
+        assert health_dt < 0.5
+
+        release.set()
+        t1.join(timeout=5.0)
+        assert first_result["status"] == 201
+
+        # After completion, lock is released and a new analysis succeeds
+        assert client.get("/api/health").json()["analysis_in_progress"] is False
+        r3 = client.post("/api/games/analyze", json={"pgn": pgn, "nodes": 10_000, "workers": 2})
+        assert r3.status_code == 201

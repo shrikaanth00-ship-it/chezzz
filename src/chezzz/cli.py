@@ -18,6 +18,7 @@ from chezzz.models import (
     SpeedPreset,
 )
 from chezzz.openings import OpeningBook
+from chezzz.pool import EnginePool, resolve_worker_count
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -41,6 +42,12 @@ def build_parser() -> argparse.ArgumentParser:
     limit_group.add_argument("--depth", type=int, help="Override search depth per position")
     analyze_p.add_argument("--engine", help="Path to Stockfish binary")
     analyze_p.add_argument("--threads", type=int, default=1, help="Engine Threads option (default: 1)")
+    analyze_p.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Parallel single-thread Stockfish workers (default: 4, capped by available cores - 1)",
+    )
     analyze_p.add_argument("--hash", type=int, default=128, help="Engine Hash MB option (default: 128)")
     analyze_p.add_argument("--db", help="Optional SQLite DB path for persistent eval caching")
     analyze_p.add_argument("--no-book", action="store_true", help="Disable ECO opening book detection")
@@ -51,6 +58,12 @@ def build_parser() -> argparse.ArgumentParser:
     serve_p.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
     serve_p.add_argument("--db", default="chezzz.db", help="SQLite DB path (default: chezzz.db)")
     serve_p.add_argument("--engine", help="Path to Stockfish binary")
+    serve_p.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Default parallel single-thread Stockfish workers (default: 4, capped by available cores - 1)",
+    )
 
     return parser
 
@@ -124,6 +137,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "analyze":
         try:
             limit = resolve_limit(args)
+            workers = resolve_worker_count(args.workers)
+            if workers > 1 and args.threads > 1:
+                raise ValueError(
+                    "Cannot combine --workers > 1 with --threads > 1; pool workers are single-threaded."
+                )
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
@@ -137,7 +155,6 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             pgn_text = pgn_path.read_text(encoding="utf-8")
 
-        settings = EngineEvalSettings(threads=args.threads, hash_mb=args.hash)
         opening_book = None if args.no_book else OpeningBook.load_default()
         db: Database | None = None
         try:
@@ -147,14 +164,31 @@ def main(argv: list[str] | None = None) -> int:
                 cache = db.eval_cache()
             else:
                 cache = {}
-            with StockfishEngine(binary_path=args.engine, settings=settings) as engine:
-                results = analyze_pgn_text(
-                    pgn_text,
-                    engine,
-                    limit,
-                    cache=cache,
-                    opening_book=opening_book,
-                )
+            if workers == 1 and args.threads > 1:
+                settings = EngineEvalSettings(threads=args.threads, hash_mb=args.hash)
+                with StockfishEngine(binary_path=args.engine, settings=settings) as engine:
+                    results = analyze_pgn_text(
+                        pgn_text,
+                        engine,
+                        limit,
+                        cache=cache,
+                        opening_book=opening_book,
+                    )
+            else:
+                pool_settings = EngineEvalSettings(threads=1, hash_mb=args.hash)
+                with EnginePool(
+                    workers=workers,
+                    binary_path=args.engine,
+                    settings=pool_settings,
+                    engine_factory=lambda s: StockfishEngine(binary_path=args.engine, settings=s),
+                ) as pool:
+                    results = analyze_pgn_text(
+                        pgn_text,
+                        pool,
+                        limit,
+                        cache=cache,
+                        opening_book=opening_book,
+                    )
         except FileNotFoundError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
@@ -176,7 +210,13 @@ def main(argv: list[str] | None = None) -> int:
         import uvicorn
         from chezzz.api import create_app
 
-        app = create_app(db_path=args.db, engine_binary=args.engine)
+        try:
+            workers = resolve_worker_count(args.workers)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+        app = create_app(db_path=args.db, engine_binary=args.engine, workers=workers)
         uvicorn.run(app, host=args.host, port=args.port)
         return 0
 

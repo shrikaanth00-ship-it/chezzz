@@ -40,6 +40,15 @@ def test_resolve_limit_presets_and_overrides() -> None:
     assert args_no_book.no_book is True
     assert args_no_book.db == "c.db"
 
+    args_workers = parser.parse_args(["analyze", "g.pgn", "--workers", "2"])
+    assert args_workers.workers == 2
+
+    args_serve_w = parser.parse_args(["serve", "--workers", "2"])
+    assert args_serve_w.workers == 2
+
+    assert cli.main(["analyze", "g.pgn", "--workers", "0"]) == 2
+    assert cli.main(["analyze", "g.pgn", "--workers", "2", "--threads", "2"]) == 2
+
 
 def test_cli_end_to_end_text_and_json(
     tmp_path: Path,

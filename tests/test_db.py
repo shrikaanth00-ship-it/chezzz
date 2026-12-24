@@ -132,3 +132,45 @@ def test_database_game_crud_search_and_cascade_delete() -> None:
             (id1,),
         ).fetchone()["n"]
         assert ply_count == 0
+
+
+def test_sqlite_eval_cache_concurrent_threads(tmp_path: Path) -> None:
+    import threading
+
+    db_file = tmp_path / "concurrent.db"
+    errors: list[Exception] = []
+
+    with Database(db_file) as db:
+        cache = db.eval_cache()
+
+        def _worker(tid: int) -> None:
+            try:
+                for j in range(15):
+                    key = EvalCacheKey(
+                        fen_epd=f"pos-{tid}-{j % 5}",
+                        engine_version="Stockfish 19",
+                        limit_kind="nodes",
+                        limit_value=200_000,
+                        multipv=1,
+                        eval_settings="{}",
+                        chess960=False,
+                    )
+                    ev = PositionEval(
+                        fen=f"fen-{tid}-{j % 5}",
+                        pvs=(PVLine(1, tid * 10 + j, None, 55.0, ("e2e4",), 12, 1000),),
+                    )
+                    cache[key] = ev
+                    got = cache.get(key)
+                    assert got is not None
+                    assert got.fen == ev.fen
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert not errors
+        assert cache.count() == 30

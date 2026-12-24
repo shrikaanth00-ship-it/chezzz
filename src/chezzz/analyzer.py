@@ -78,26 +78,47 @@ def analyze_game(
     cache_hits = 0
     total_nodes = 0
 
-    # Pass 1: evaluate every non-terminal position at MultiPV=1
-    pass1_evals: list[PositionEval] = []
-    for b in boards:
+    # Pass 1: evaluate every unique non-terminal position at MultiPV=1 (parallel when pooled)
+    pass1_evals: list[PositionEval | None] = [None] * len(boards)
+    pending1_keys: list[EvalCacheKey] = []
+    pending1_boards: list[chess.Board] = []
+    key1_to_indices: dict[EvalCacheKey, list[int]] = {}
+
+    for idx, b in enumerate(boards):
         terminal = evaluate_terminal(b)
         if terminal is not None:
-            pass1_evals.append(terminal)
+            pass1_evals[idx] = terminal
             continue
 
         key1 = make_cache_key(b, engine, limit, multipv=1)
         cached = eval_cache.get(key1)
         if cached is not None:
             cache_hits += 1
-            pass1_evals.append(cached)
+            pass1_evals[idx] = cached
+        elif key1 in key1_to_indices:
+            cache_hits += 1
+            key1_to_indices[key1].append(idx)
         else:
-            ev = engine.evaluate(b, limit, multipv=1)
+            key1_to_indices[key1] = [idx]
+            pending1_keys.append(key1)
+            pending1_boards.append(b)
+
+    if pending1_boards:
+        if hasattr(engine, "evaluate_batch"):
+            batch1 = engine.evaluate_batch([(b, limit, 1) for b in pending1_boards])
+        else:
+            batch1 = [engine.evaluate(b, limit, multipv=1) for b in pending1_boards]
+
+        for key1, ev in zip(pending1_keys, batch1, strict=True):
             eval_cache[key1] = ev
             pass1_engine_calls += 1
             if ev.pvs and ev.pvs[0].nodes is not None:
                 total_nodes += ev.pvs[0].nodes
-            pass1_evals.append(ev)
+            for idx in key1_to_indices[key1]:
+                pass1_evals[idx] = ev
+
+    pass1_resolved: list[PositionEval] = [ev for ev in pass1_evals if ev is not None]
+    assert len(pass1_resolved) == len(boards)
 
     # Detect Book moves and ECO opening using Pass 1 soundness guards
     is_standard_start = (not boards[0].chess960) and (boards[0].epd() == _STANDARD_START_EPD)
@@ -117,11 +138,11 @@ def analyze_game(
                 detected_opening = exact
 
             is_white = boards[i].turn == chess.WHITE
-            wp_before = to_mover_win_prob(pass1_evals[i].top_win_prob_white(), is_white)
-            wp_after = to_mover_win_prob(pass1_evals[i + 1].top_win_prob_white(), is_white)
+            wp_before = to_mover_win_prob(pass1_resolved[i].top_win_prob_white(), is_white)
+            wp_after = to_mover_win_prob(pass1_resolved[i + 1].top_win_prob_white(), is_white)
             wp_loss = max(0.0, wp_before - wp_after)
-            mate_before = to_mover_mate_in(pass1_evals[i], is_white)
-            mate_after = to_mover_mate_in(pass1_evals[i + 1], is_white)
+            mate_before = to_mover_mate_in(pass1_resolved[i], is_white)
+            mate_after = to_mover_mate_in(pass1_resolved[i + 1], is_white)
 
             newly_mated = (mate_before is None or mate_before >= 0) and (
                 mate_after is not None and mate_after < 0
@@ -138,23 +159,41 @@ def analyze_game(
 
     # Pass 2: run MultiPV=2 ONLY where the player found Pass 1's best move, >=2 legal moves, and not Book
     pass2_evals: dict[int, PositionEval] = {}
+    pending2_keys: list[EvalCacheKey] = []
+    pending2_boards: list[chess.Board] = []
+    key2_to_indices: dict[EvalCacheKey, list[int]] = {}
+
     for i, move in enumerate(moves):
         if i in book_plies:
             continue
-        pass1_best = pass1_evals[i].top_move_uci()
+        pass1_best = pass1_resolved[i].top_move_uci()
         if move.uci() == pass1_best and boards[i].legal_moves.count() >= 2:
             key2 = make_cache_key(boards[i], engine, limit, multipv=2)
             cached2 = eval_cache.get(key2)
             if cached2 is not None:
                 cache_hits += 1
                 pass2_evals[i] = cached2
+            elif key2 in key2_to_indices:
+                cache_hits += 1
+                key2_to_indices[key2].append(i)
             else:
-                ev2 = engine.evaluate(boards[i], limit, multipv=2)
-                eval_cache[key2] = ev2
-                pass2_engine_calls += 1
-                if ev2.pvs and ev2.pvs[0].nodes is not None:
-                    total_nodes += ev2.pvs[0].nodes
-                pass2_evals[i] = ev2
+                key2_to_indices[key2] = [i]
+                pending2_keys.append(key2)
+                pending2_boards.append(boards[i])
+
+    if pending2_boards:
+        if hasattr(engine, "evaluate_batch"):
+            batch2 = engine.evaluate_batch([(b, limit, 2) for b in pending2_boards])
+        else:
+            batch2 = [engine.evaluate(b, limit, multipv=2) for b in pending2_boards]
+
+        for key2, ev2 in zip(pending2_keys, batch2, strict=True):
+            eval_cache[key2] = ev2
+            pass2_engine_calls += 1
+            if ev2.pvs and ev2.pvs[0].nodes is not None:
+                total_nodes += ev2.pvs[0].nodes
+            for idx in key2_to_indices[key2]:
+                pass2_evals[idx] = ev2
 
     plies: list[PlyAnalysis] = []
     white_accs: list[float] = []
@@ -167,8 +206,8 @@ def analyze_game(
     for i, move in enumerate(moves):
         board_before = boards[i]
         is_white = board_before.turn == chess.WHITE
-        eval_before = pass1_evals[i]
-        eval_after = pass1_evals[i + 1]
+        eval_before = pass1_resolved[i]
+        eval_after = pass1_resolved[i + 1]
 
         wp_before = to_mover_win_prob(eval_before.top_win_prob_white(), is_white)
         wp_after = to_mover_win_prob(eval_after.top_win_prob_white(), is_white)

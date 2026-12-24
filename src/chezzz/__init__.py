@@ -18,12 +18,20 @@ from chezzz.models import (
     SpeedPreset,
 )
 from chezzz.openings import Opening, OpeningBook
+from chezzz.pool import (
+    EnginePool,
+    default_worker_count,
+    detect_physical_cores,
+    max_worker_count,
+    resolve_worker_count,
+)
 
 __all__ = [
     "AnalysisStats",
     "Classification",
     "Database",
     "EngineEvalSettings",
+    "EnginePool",
     "EvalCache",
     "EvalCacheKey",
     "GameAnalysis",
@@ -40,5 +48,9 @@ __all__ = [
     "analyze_pgn_file",
     "analyze_pgn_text",
     "create_app",
+    "default_worker_count",
+    "detect_physical_cores",
     "make_cache_key",
+    "max_worker_count",
+    "resolve_worker_count",
 ]

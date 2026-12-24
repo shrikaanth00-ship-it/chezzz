@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import threading
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -19,6 +20,7 @@ from chezzz.db import Database
 from chezzz.engine import ChessEngine, StockfishEngine, find_stockfish_binary
 from chezzz.models import EngineEvalSettings, SearchLimit, SpeedPreset
 from chezzz.openings import OpeningBook
+from chezzz.pool import EnginePool, resolve_worker_count
 
 
 class AnalyzeGameRequest(BaseModel):
@@ -29,14 +31,21 @@ class AnalyzeGameRequest(BaseModel):
     nodes: int | None = Field(default=None, gt=0)
     depth: int | None = Field(default=None, gt=0)
     threads: int = Field(default=1, ge=1, le=64)
+    workers: int | None = Field(default=None, ge=1)
     hash_mb: int = Field(default=128, ge=16, le=4096)
     source: str = "pgn"
     external_id: str | None = None
 
     @model_validator(mode="after")
-    def _validate_limit_exclusivity(self) -> AnalyzeGameRequest:
+    def _validate_limit_and_workers(self) -> AnalyzeGameRequest:
         if self.nodes is not None and self.depth is not None:
             raise ValueError("Specify at most one of 'nodes' or 'depth', not both.")
+        if self.workers is not None:
+            resolve_worker_count(self.workers)
+            if self.workers > 1 and self.threads > 1:
+                raise ValueError(
+                    "Cannot combine workers > 1 with threads > 1; pool workers are single-threaded."
+                )
         return self
 
     def to_search_limit(self) -> SearchLimit:
@@ -52,11 +61,14 @@ def create_app(
     engine_binary: str | None = None,
     engine_factory: Callable[[EngineEvalSettings], ChessEngine] | None = None,
     opening_book: OpeningBook | None = None,
+    workers: int | None = None,
 ) -> FastAPI:
     """Create and configure the chezzz FastAPI application."""
     db = Database(db_path)
     book = opening_book if opening_book is not None else OpeningBook.load_default()
     eval_cache = db.eval_cache()
+    default_workers = resolve_worker_count(workers)
+    analysis_lock = threading.Lock()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -98,6 +110,7 @@ def create_app(
             "stockfish_available": _stockfish_available(),
             "openings_loaded": len(book),
             "cached_evals": eval_cache.count(),
+            "analysis_in_progress": analysis_lock.locked(),
         }
 
     @app.post("/api/games/analyze", status_code=status.HTTP_201_CREATED)
@@ -116,36 +129,67 @@ def create_app(
                 detail="No valid mainline moves found in PGN.",
             )
 
-        limit = payload.to_search_limit()
-        settings = EngineEvalSettings(threads=payload.threads, hash_mb=payload.hash_mb)
-        try:
-            engine = _make_engine(settings)
-        except FileNotFoundError as exc:
+        req_workers = payload.workers if payload.workers is not None else default_workers
+        if req_workers > 1 and payload.threads > 1:
             raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=str(exc),
-            ) from exc
-
-        try:
-            analysis = analyze_game(
-                game,
-                engine,
-                limit,
-                cache=eval_cache,
-                opening_book=book,
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Cannot combine workers > 1 with threads > 1; pool workers are single-threaded.",
             )
-        finally:
-            engine.close()
 
-        game_id = db.save_game(
-            pgn=pgn_text,
-            analysis=analysis,
-            source=payload.source,
-            external_id=payload.external_id,
-        )
-        stored = db.get_game(game_id)
-        assert stored is not None
-        return stored
+        if not analysis_lock.acquire(blocking=False):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Another game analysis is already in progress.",
+            )
+
+        limit = payload.to_search_limit()
+        try:
+            try:
+                if req_workers == 1 and payload.threads > 1:
+                    single_settings = EngineEvalSettings(
+                        threads=payload.threads,
+                        hash_mb=payload.hash_mb,
+                    )
+                    with _make_engine(single_settings) as engine:
+                        analysis = analyze_game(
+                            game,
+                            engine,
+                            limit,
+                            cache=eval_cache,
+                            opening_book=book,
+                        )
+                else:
+                    pool_settings = EngineEvalSettings(threads=1, hash_mb=payload.hash_mb)
+                    with EnginePool(
+                        workers=req_workers,
+                        binary_path=engine_binary,
+                        settings=pool_settings,
+                        engine_factory=engine_factory,
+                    ) as pool:
+                        analysis = analyze_game(
+                            game,
+                            pool,
+                            limit,
+                            cache=eval_cache,
+                            opening_book=book,
+                        )
+            except FileNotFoundError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=str(exc),
+                ) from exc
+
+            game_id = db.save_game(
+                pgn=pgn_text,
+                analysis=analysis,
+                source=payload.source,
+                external_id=payload.external_id,
+            )
+            stored = db.get_game(game_id)
+            assert stored is not None
+            return stored
+        finally:
+            analysis_lock.release()
 
     @app.get("/api/games")
     def list_games(
