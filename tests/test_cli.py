@@ -31,6 +31,15 @@ def test_resolve_limit_presets_and_overrides() -> None:
     with pytest.raises(SystemExit):
         parser.parse_args(["analyze", "g.pgn", "--nodes", "100", "--depth", "10"])
 
+    args_serve = parser.parse_args(["serve", "--port", "9000", "--db", "tmp.db"])
+    assert args_serve.command == "serve"
+    assert args_serve.port == 9000
+    assert args_serve.db == "tmp.db"
+
+    args_no_book = parser.parse_args(["analyze", "g.pgn", "--no-book", "--db", "c.db"])
+    assert args_no_book.no_book is True
+    assert args_no_book.db == "c.db"
+
 
 def test_cli_end_to_end_text_and_json(
     tmp_path: Path,

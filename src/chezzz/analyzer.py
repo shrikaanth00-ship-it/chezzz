@@ -9,18 +9,27 @@ from pathlib import Path
 import chess
 import chess.pgn
 
-from chezzz.classifier import classify_move, compute_pass2_great_gap
+from chezzz.classifier import (
+    GOOD_LOSS_MAX,
+    MATE_MISS_MAX_MOVES,
+    classify_move,
+    compute_pass2_great_gap,
+)
 from chezzz.engine import ChessEngine, evaluate_terminal
 from chezzz.models import (
     AnalysisStats,
     Classification,
+    EvalCache,
     EvalCacheKey,
     GameAnalysis,
     PlyAnalysis,
     PositionEval,
     SearchLimit,
 )
+from chezzz.openings import Opening, OpeningBook
 from chezzz.scoring import game_accuracy, move_accuracy, to_mover_mate_in, to_mover_win_prob
+
+_STANDARD_START_EPD = chess.Board().epd()
 
 
 def make_cache_key(
@@ -49,11 +58,12 @@ def analyze_game(
     game: chess.pgn.Game,
     engine: ChessEngine,
     limit: SearchLimit,
-    cache: dict[EvalCacheKey, PositionEval] | None = None,
+    cache: EvalCache | None = None,
+    opening_book: OpeningBook | None = None,
 ) -> GameAnalysis:
     """Analyze all mainline plies of a parsed PGN game using a two-pass strategy."""
     start = time.perf_counter()
-    eval_cache = {} if cache is None else cache
+    eval_cache: EvalCache = {} if cache is None else cache
 
     board = game.board()
     boards: list[chess.Board] = [board.copy()]
@@ -89,9 +99,48 @@ def analyze_game(
                 total_nodes += ev.pvs[0].nodes
             pass1_evals.append(ev)
 
-    # Pass 2: run MultiPV=2 ONLY where the player found Pass 1's best move and >=2 legal moves
+    # Detect Book moves and ECO opening using Pass 1 soundness guards
+    is_standard_start = (not boards[0].chess960) and (boards[0].epd() == _STANDARD_START_EPD)
+    in_book = opening_book is not None and is_standard_start
+    detected_opening: Opening | None = None
+    book_plies: set[int] = set()
+    if opening_book is not None and in_book:
+        for i in range(len(moves)):
+            if not in_book:
+                break
+            next_board = boards[i + 1]
+            if not opening_book.is_book_position(next_board):
+                in_book = False
+                break
+            exact = opening_book.lookup_board(next_board)
+            if exact is not None:
+                detected_opening = exact
+
+            is_white = boards[i].turn == chess.WHITE
+            wp_before = to_mover_win_prob(pass1_evals[i].top_win_prob_white(), is_white)
+            wp_after = to_mover_win_prob(pass1_evals[i + 1].top_win_prob_white(), is_white)
+            wp_loss = max(0.0, wp_before - wp_after)
+            mate_before = to_mover_mate_in(pass1_evals[i], is_white)
+            mate_after = to_mover_mate_in(pass1_evals[i + 1], is_white)
+
+            newly_mated = (mate_before is None or mate_before >= 0) and (
+                mate_after is not None and mate_after < 0
+            )
+            missed_short_mate = (
+                mate_before is not None
+                and 1 <= mate_before <= MATE_MISS_MAX_MOVES
+                and (mate_after is None or mate_after < 0)
+            )
+            if wp_loss <= GOOD_LOSS_MAX and not newly_mated and not missed_short_mate:
+                book_plies.add(i)
+            else:
+                in_book = False
+
+    # Pass 2: run MultiPV=2 ONLY where the player found Pass 1's best move, >=2 legal moves, and not Book
     pass2_evals: dict[int, PositionEval] = {}
     for i, move in enumerate(moves):
+        if i in book_plies:
+            continue
         pass1_best = pass1_evals[i].top_move_uci()
         if move.uci() == pass1_best and boards[i].legal_moves.count() >= 2:
             key2 = make_cache_key(boards[i], engine, limit, multipv=2)
@@ -128,29 +177,33 @@ def analyze_game(
 
         legal_count = board_before.legal_moves.count()
         pass1_best_uci = eval_before.top_move_uci()
-        played_is_pass2_top, gap, pv1_wp = compute_pass2_great_gap(
-            move.uci(),
-            pass2_evals.get(i),
-            is_white,
-            legal_count,
-        )
-        mover_mate_before = to_mover_mate_in(eval_before, is_white)
-        mover_mate_after = to_mover_mate_in(eval_after, is_white)
+        if i in book_plies:
+            gap = None
+            classification = Classification.BOOK
+        else:
+            played_is_pass2_top, gap, pv1_wp = compute_pass2_great_gap(
+                move.uci(),
+                pass2_evals.get(i),
+                is_white,
+                legal_count,
+            )
+            mover_mate_before = to_mover_mate_in(eval_before, is_white)
+            mover_mate_after = to_mover_mate_in(eval_after, is_white)
 
-        classification = classify_move(
-            played_move_uci=move.uci(),
-            pass1_best_move_uci=pass1_best_uci,
-            win_prob_before=wp_before,
-            win_prob_after=wp_after,
-            win_prob_loss=wp_loss,
-            legal_move_count=legal_count,
-            prev_opp_win_prob_loss=prev_opp_win_prob_loss,
-            played_is_pass2_top=played_is_pass2_top,
-            pass2_second_best_gap=gap,
-            pass2_top_win_prob=pv1_wp,
-            mover_mate_before=mover_mate_before,
-            mover_mate_after=mover_mate_after,
-        )
+            classification = classify_move(
+                played_move_uci=move.uci(),
+                pass1_best_move_uci=pass1_best_uci,
+                win_prob_before=wp_before,
+                win_prob_after=wp_after,
+                win_prob_loss=wp_loss,
+                legal_move_count=legal_count,
+                prev_opp_win_prob_loss=prev_opp_win_prob_loss,
+                played_is_pass2_top=played_is_pass2_top,
+                pass2_second_best_gap=gap,
+                pass2_top_win_prob=pv1_wp,
+                mover_mate_before=mover_mate_before,
+                mover_mate_after=mover_mate_after,
+            )
 
         move_san = board_before.san(move)
         best_san: str | None = None
@@ -208,7 +261,8 @@ def analyze_game(
         result=headers.get("Result", "*"),
         event=headers.get("Event", "?"),
         date=headers.get("Date", "????.??.??"),
-        eco=headers.get("ECO", ""),
+        eco=detected_opening.eco if detected_opening is not None else headers.get("ECO", ""),
+        opening_name=detected_opening.name if detected_opening is not None else "",
         engine_version=engine.version,
         limit=limit,
         white_accuracy=game_accuracy(white_accs),
@@ -230,17 +284,20 @@ def analyze_pgn_text(
     pgn_text: str,
     engine: ChessEngine,
     limit: SearchLimit,
-    cache: dict[EvalCacheKey, PositionEval] | None = None,
+    cache: EvalCache | None = None,
+    opening_book: OpeningBook | None = None,
 ) -> list[GameAnalysis]:
     """Parse and analyze all games in a PGN string using a shared evaluation cache."""
-    shared_cache = {} if cache is None else cache
+    shared_cache: EvalCache = {} if cache is None else cache
     stream = io.StringIO(pgn_text)
     results: list[GameAnalysis] = []
     while True:
         game = chess.pgn.read_game(stream)
         if game is None:
             break
-        results.append(analyze_game(game, engine, limit, cache=shared_cache))
+        results.append(
+            analyze_game(game, engine, limit, cache=shared_cache, opening_book=opening_book)
+        )
     return results
 
 
@@ -248,7 +305,14 @@ def analyze_pgn_file(
     path: Path,
     engine: ChessEngine,
     limit: SearchLimit,
-    cache: dict[EvalCacheKey, PositionEval] | None = None,
+    cache: EvalCache | None = None,
+    opening_book: OpeningBook | None = None,
 ) -> list[GameAnalysis]:
     """Read a PGN file from disk and analyze all games."""
-    return analyze_pgn_text(path.read_text(encoding="utf-8"), engine, limit, cache=cache)
+    return analyze_pgn_text(
+        path.read_text(encoding="utf-8"),
+        engine,
+        limit,
+        cache=cache,
+        opening_book=opening_book,
+    )

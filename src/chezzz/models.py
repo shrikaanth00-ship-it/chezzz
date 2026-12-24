@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, dataclass
 from enum import Enum
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 
 class Classification(str, Enum):
     """Move quality classifications (Brilliant deferred until SEE is implemented)."""
 
+    BOOK = "Book"
     BEST = "Best"
     GREAT = "Great"
     EXCELLENT = "Excellent"
@@ -89,6 +90,14 @@ class EvalCacheKey:
     multipv: int
     eval_settings: str
     chess960: bool = False
+
+
+class EvalCache(Protocol):
+    """Protocol implemented by dict caches and SQLiteEvalCache."""
+
+    def get(self, key: EvalCacheKey) -> PositionEval | None: ...
+
+    def __setitem__(self, key: EvalCacheKey, value: PositionEval) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -186,6 +195,7 @@ class GameAnalysis:
     black_counts: dict[str, int]
     plies: tuple[PlyAnalysis, ...]
     stats: AnalysisStats
+    opening_name: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize analysis into a JSON-compatible dictionary."""

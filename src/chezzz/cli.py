@@ -8,15 +8,16 @@ import sys
 from pathlib import Path
 
 from chezzz.analyzer import analyze_pgn_text
+from chezzz.db import Database
 from chezzz.engine import StockfishEngine
 from chezzz.models import (
     EngineEvalSettings,
-    EvalCacheKey,
+    EvalCache,
     GameAnalysis,
-    PositionEval,
     SearchLimit,
     SpeedPreset,
 )
+from chezzz.openings import OpeningBook
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -41,7 +42,15 @@ def build_parser() -> argparse.ArgumentParser:
     analyze_p.add_argument("--engine", help="Path to Stockfish binary")
     analyze_p.add_argument("--threads", type=int, default=1, help="Engine Threads option (default: 1)")
     analyze_p.add_argument("--hash", type=int, default=128, help="Engine Hash MB option (default: 128)")
+    analyze_p.add_argument("--db", help="Optional SQLite DB path for persistent eval caching")
+    analyze_p.add_argument("--no-book", action="store_true", help="Disable ECO opening book detection")
     analyze_p.add_argument("--json", action="store_true", help="Output analysis as JSON")
+
+    serve_p = subparsers.add_parser("serve", help="Run the local FastAPI backend server")
+    serve_p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    serve_p.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
+    serve_p.add_argument("--db", default="chezzz.db", help="SQLite DB path (default: chezzz.db)")
+    serve_p.add_argument("--engine", help="Path to Stockfish binary")
 
     return parser
 
@@ -67,6 +76,9 @@ def format_analysis_text(analysis: GameAnalysis) -> str:
     """Format a GameAnalysis as a human-readable summary and move table."""
     lines: list[str] = []
     lines.append(f"{analysis.white} vs {analysis.black} ({analysis.result})")
+    if analysis.opening_name:
+        eco_prefix = f"{analysis.eco} " if analysis.eco else ""
+        lines.append(f"Opening: {eco_prefix}{analysis.opening_name}")
     lines.append(
         f"Engine: {analysis.engine_version} | Limit: {analysis.limit.kind}={analysis.limit.value:,}"
     )
@@ -126,13 +138,29 @@ def main(argv: list[str] | None = None) -> int:
             pgn_text = pgn_path.read_text(encoding="utf-8")
 
         settings = EngineEvalSettings(threads=args.threads, hash_mb=args.hash)
+        opening_book = None if args.no_book else OpeningBook.load_default()
+        db: Database | None = None
         try:
+            cache: EvalCache
+            if args.db:
+                db = Database(args.db)
+                cache = db.eval_cache()
+            else:
+                cache = {}
             with StockfishEngine(binary_path=args.engine, settings=settings) as engine:
-                cache: dict[EvalCacheKey, PositionEval] = {}
-                results = analyze_pgn_text(pgn_text, engine, limit, cache=cache)
+                results = analyze_pgn_text(
+                    pgn_text,
+                    engine,
+                    limit,
+                    cache=cache,
+                    opening_book=opening_book,
+                )
         except FileNotFoundError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
+        finally:
+            if db is not None:
+                db.close()
 
         if not results:
             print("Error: No games found in PGN input.", file=sys.stderr)
@@ -142,6 +170,14 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps([g.to_dict() for g in results], indent=2))
         else:
             print("\n\n".join(format_analysis_text(g) for g in results))
+        return 0
+
+    if args.command == "serve":
+        import uvicorn
+        from chezzz.api import create_app
+
+        app = create_app(db_path=args.db, engine_binary=args.engine)
+        uvicorn.run(app, host=args.host, port=args.port)
         return 0
 
     return 2
